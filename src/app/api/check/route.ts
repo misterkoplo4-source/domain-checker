@@ -1,193 +1,218 @@
 import { NextRequest, NextResponse } from "next/server";
 
+export type CheckStatus =
+  | "AKTIF"
+  | "REDIRECT"
+  | "BLOKIR_INDIKASI"
+  | "MATI"
+  | "INVALID";
+
 export interface CheckResult {
   raw: string;
   normalized: string;
   submitUrl: string;
   validFormat: boolean;
   reason?: string;
-  status: "AKTIF" | "REDIRECT" | "BLOKIR_INDIKASI" | "MATI" | "INVALID";
+  status: CheckStatus;
   httpCode?: number;
-  finalUrl?: string;
   title?: string;
+  finalUrl?: string;
   latencyMs?: number;
 }
 
-function normalizeAndValidate(rawInput: string): {
-  valid: boolean;
-  reason?: string;
-  normalized: string;
-  submitUrl: string;
-} {
-  let trimmed = rawInput.trim();
-  if (!trimmed) {
-    return { valid: false, reason: "Kosong", normalized: "", submitUrl: "" };
-  }
+function normalizeUrlInput(rawInput: string) {
+  const trimmed = rawInput.trim();
+  const withProtocol = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
 
-  if (!/^https?:\/\//i.test(trimmed)) {
-    trimmed = "https://" + trimmed;
-  }
-
-  if (trimmed.length > 300) {
-    return {
-      valid: false,
-      reason: "Lebih dari 300 karakter",
-      normalized: "",
-      submitUrl: trimmed,
-    };
-  }
-
-  let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    const parsed = new URL(withProtocol);
+    if (!parsed.hostname || !parsed.hostname.includes(".")) {
+      return { valid: false, reason: "Domain tidak lengkap" };
+    }
+    const cleanHost = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    const normalized = `${cleanHost}${cleanPath}`;
+    const submitUrl = `${parsed.protocol}//${cleanHost}${cleanPath || "/"}`.replace(
+      /\/$/,
+      ""
+    );
+
+    return {
+      valid: true,
+      normalized,
+      submitUrl: submitUrl || `${parsed.protocol}//${cleanHost}`,
+      parsedUrl: parsed,
+    };
   } catch {
-    return {
-      valid: false,
-      reason: "Format URL tidak valid",
-      normalized: "",
-      submitUrl: trimmed,
-    };
+    return { valid: false, reason: "Format URL tidak valid" };
   }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return {
-      valid: false,
-      reason: "Harus http atau https",
-      normalized: "",
-      submitUrl: trimmed,
-    };
-  }
-
-  if (parsed.port) {
-    return {
-      valid: false,
-      reason: "Tidak boleh memakai port",
-      normalized: "",
-      submitUrl: trimmed,
-    };
-  }
-
-  if (parsed.username || parsed.password) {
-    return {
-      valid: false,
-      reason: "Tidak boleh ada user/password",
-      normalized: "",
-      submitUrl: trimmed,
-    };
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === "localhost" ||
-    /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
-    host.includes(":")
-  ) {
-    return {
-      valid: false,
-      reason: "Bukan IP atau localhost",
-      normalized: "",
-      submitUrl: trimmed,
-    };
-  }
-
-  if (!host.includes(".")) {
-    return {
-      valid: false,
-      reason: "Domain tidak lengkap",
-      normalized: "",
-      submitUrl: trimmed,
-    };
-  }
-
-  const cleanHost = host.replace(/^www\./, "");
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  const normalized = `${cleanHost}${cleanPath}`;
-  const submitUrl = `${parsed.protocol}//${cleanHost}${cleanPath}`;
-
-  return { valid: true, normalized, submitUrl };
 }
 
-export async function POST(req: NextRequest) {
-  try {
-    const body = await req.json();
-    const rawUrl = typeof body?.url === "string" ? body.url : "";
-    const check = normalizeAndValidate(rawUrl);
+function extractTitle(html: string): string {
+  const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (!match) return "";
+  return match[1].replace(/\s+/g, " ").trim().slice(0, 140);
+}
 
-    if (!check.valid) {
-      return NextResponse.json<CheckResult>({
-        raw: rawUrl,
-        normalized: check.normalized,
-        submitUrl: check.submitUrl,
-        validFormat: false,
-        reason: check.reason,
-        status: "INVALID",
-      });
-    }
+function extractRedirectTarget(html: string, baseUrl: string): string | null {
+  const metaMatch = html.match(
+    /<meta[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"'>\s;]+)[^"']*["'][^>]*>/i
+  );
+  if (metaMatch?.[1]) {
+    try {
+      return new URL(metaMatch[1].trim(), baseUrl).toString();
+    } catch {}
+  }
 
-    const start = Date.now();
+  const jsMatch = html.match(
+    /(?:window\.location(?:\.href)?|location\.(?:href|replace|assign))\s*(?:=|\()\s*["']([^"']+)["']/i
+  );
+  if (jsMatch?.[1]) {
+    try {
+      return new URL(jsMatch[1].trim(), baseUrl).toString();
+    } catch {}
+  }
+
+  return null;
+}
+
+async function fetchFollowAll(initialUrl: string, timeoutMs = 8000) {
+  const start = Date.now();
+  let currentUrl = initialUrl;
+  let finalResponse: Response | null = null;
+  let html = "";
+
+  for (let hop = 0; hop < 5; hop++) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const res = await fetch(check.submitUrl, {
+      const res = await fetch(currentUrl, {
         method: "GET",
         redirect: "follow",
         signal: controller.signal,
         headers: {
           "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-          Accept: "text/html,application/xhtml+xml",
+            "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+          Accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         },
       });
-      clearTimeout(timeout);
+      clearTimeout(timer);
 
-      const latencyMs = Date.now() - start;
-      const html = await res.text();
-      const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-      const title = titleMatch
-        ? titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 120)
-        : "(Tanpa judul)";
+      finalResponse = res;
+      currentUrl = res.url || currentUrl;
 
-      const finalUrl = res.url || check.submitUrl;
-      const isBlocked =
-        /internetpositif|trustpositif|komdigi|kominfo|blokir|blocked/i.test(
-          finalUrl + " " + title
-        );
+      const contentType = res.headers.get("content-type") || "";
+      if (contentType.includes("text/html") || contentType === "") {
+        html = await res.text();
+        const nextTarget = extractRedirectTarget(html, currentUrl);
+        if (nextTarget && nextTarget !== currentUrl) {
+          currentUrl = nextTarget;
+          continue;
+        }
+      }
+      break;
+    } catch (err) {
+      clearTimeout(timer);
+      throw err;
+    }
+  }
 
-      const initialHost = new URL(check.submitUrl).hostname.replace(
-        /^www\./,
-        ""
+  return {
+    response: finalResponse,
+    finalUrl: currentUrl,
+    html,
+    latencyMs: Date.now() - start,
+  };
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const raw = typeof body?.url === "string" ? body.url.trim() : "";
+
+    if (!raw) {
+      return NextResponse.json({
+        raw: "",
+        normalized: "",
+        submitUrl: "",
+        validFormat: false,
+        reason: "URL kosong",
+        status: "INVALID",
+      } satisfies CheckResult);
+    }
+
+    const norm = normalizeUrlInput(raw);
+    if (!norm.valid || !norm.normalized || !norm.submitUrl) {
+      return NextResponse.json({
+        raw,
+        normalized: raw,
+        submitUrl: raw,
+        validFormat: false,
+        reason: norm.reason || "Format tidak valid",
+        status: "INVALID",
+      } satisfies CheckResult);
+    }
+
+    try {
+      const { response, finalUrl, html, latencyMs } = await fetchFollowAll(
+        norm.submitUrl
       );
-      const finalHost = new URL(finalUrl).hostname.replace(/^www\./, "");
-      const redirected = res.redirected && initialHost !== finalHost;
+      const httpCode = response?.status;
+      const title = html ? extractTitle(html) : "";
+      const combined = `${title} ${finalUrl} ${norm.submitUrl}`.toLowerCase();
 
-      let status: CheckResult["status"] = "AKTIF";
-      if (isBlocked) status = "BLOKIR_INDIKASI";
-      else if (redirected) status = "REDIRECT";
+      const blockedPattern =
+        /internetpositif|trustpositif|komdigi|kominfo|nawala|blokir|blocked by administrator/i;
+      const redirectedHost =
+        finalUrl &&
+        new URL(finalUrl).hostname.toLowerCase().replace(/^www\./, "") !==
+          norm.normalized.split("/")[0];
 
-      return NextResponse.json<CheckResult>({
-        raw: rawUrl,
-        normalized: check.normalized,
-        submitUrl: check.submitUrl,
+      let status: CheckStatus = "AKTIF";
+      if (blockedPattern.test(combined)) {
+        status = "BLOKIR_INDIKASI";
+      } else if (redirectedHost) {
+        status = "REDIRECT";
+      } else if (!httpCode || httpCode >= 500) {
+        status = "MATI";
+      }
+
+      return NextResponse.json({
+        raw,
+        normalized: norm.normalized,
+        submitUrl: norm.submitUrl,
         validFormat: true,
         status,
-        httpCode: res.status,
+        httpCode,
+        title: title || undefined,
         finalUrl,
-        title,
         latencyMs,
-      });
+      } satisfies CheckResult);
     } catch {
-      clearTimeout(timeout);
-      return NextResponse.json<CheckResult>({
-        raw: rawUrl,
-        normalized: check.normalized,
-        submitUrl: check.submitUrl,
+      return NextResponse.json({
+        raw,
+        normalized: norm.normalized,
+        submitUrl: norm.submitUrl,
         validFormat: true,
         status: "MATI",
-        latencyMs: Date.now() - start,
-      });
+        reason: "Timeout / gagal terhubung",
+      } satisfies CheckResult);
     }
   } catch {
-    return NextResponse.json({ error: "Bad request" }, { status: 400 });
+    return NextResponse.json(
+      {
+        raw: "",
+        normalized: "",
+        submitUrl: "",
+        validFormat: false,
+        reason: "Request tidak valid",
+        status: "INVALID",
+      } satisfies CheckResult,
+      { status: 400 }
+    );
   }
 }
