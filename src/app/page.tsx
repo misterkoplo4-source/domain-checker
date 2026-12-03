@@ -100,6 +100,24 @@ export default function DomainCheckerPage() {
     return results.filter((r) => r.status === filter);
   }, [results, filter]);
 
+  const isTargetGambling = (r: CheckResult) => {
+    if (r.httpCode !== 200) return false;
+    const targetUrl = r.finalUrl || r.submitUrl || "";
+    const combined = `${r.title ?? ""} ${targetUrl} ${
+      r.submitUrl ?? ""
+    }`.toLowerCase();
+
+    const isErrorOrBlocked =
+      /404|not found|internetpositif|trustpositif|komdigi|kominfo|blokir|blocked|access denied/i.test(
+        combined
+      );
+    if (isErrorOrBlocked) return false;
+
+    return /(slot|gacor|toto|casino|judi|maxwin|poker|bandar|pragmatic|pgsoft|slot88|hoki|jp|zeus|bet|sbobet)/i.test(
+      combined
+    );
+  };
+
   const activeItems = useMemo(
     () =>
       results.filter((r) => r.status === "AKTIF" || r.status === "REDIRECT"),
@@ -107,48 +125,41 @@ export default function DomainCheckerPage() {
   );
 
   const copyCleanLinks = () => {
-    const text = activeItems.map((item) => item.submitUrl).join("\n");
+    const text = activeItems
+      .map((item) => item.finalUrl || item.submitUrl)
+      .join("\n");
     navigator.clipboard.writeText(text);
-    saveToVault(activeItems.map((i) => i.normalized));
+    saveToVault(
+      activeItems.map((i) =>
+        (i.finalUrl || i.submitUrl)
+          .toLowerCase()
+          .replace(/^https?:\/\//, "")
+          .replace(/^www\./, "")
+          .replace(/\/+$/, "")
+      )
+    );
     alert(`${activeItems.length} link bersih disalin & disimpan ke Brankas Tim!`);
   };
 
   const exportCsv = () => {
-    const isRealGambling = (r: CheckResult) => {
-      if (r.httpCode !== 200) return false;
-      const combined = `${r.title ?? ""} ${r.submitUrl ?? ""} ${
-        r.finalUrl ?? ""
-      }`.toLowerCase();
-      const isBlockedOrNotFound =
-        /404|not found|internetpositif|trustpositif|komdigi|kominfo|blokir|blocked/i.test(
-          combined
-        );
-      if (isBlockedOrNotFound) return false;
-
-      return /(slot|gacor|toto|casino|judi|maxwin|poker|bandar|pragmatic|pgsoft|slot88|hoki|jp|zeus)/i.test(
-        combined
-      );
-    };
-
+    const validRows = results.filter(isTargetGambling);
     const header =
-      "Status,Normalized,Submit_URL,HTTP_Code,Title,Final_URL,Submit_Judi_Valid\n";
-    const rows = results
+      "Target_Judi_URL,HTTP_Code,Title,Original_Input_URL,Normalized\n";
+    const rows = validRows
       .map((r) => {
-        const validJudiUrl = isRealGambling(r) ? r.submitUrl : "";
-        return `"${r.status}","${r.normalized}","${r.submitUrl}","${
-          r.httpCode ?? ""
-        }","${(r.title ?? r.reason ?? "").replace(/"/g, '""')}","${
-          r.finalUrl ?? ""
-        }","${validJudiUrl}"`;
+        const targetUrl = r.finalUrl || r.submitUrl;
+        return `"${targetUrl}","${r.httpCode ?? ""}","${(r.title ?? "")
+          .replace(/"/g, '""')}","${r.submitUrl}","${r.normalized}"`;
       })
       .join("\n");
+
     const blob = new Blob([header + rows], {
       type: "text/csv;charset=utf-8;",
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `hasil-cek-domain-${Date.now()}.csv`;
+    a.download = `target-judi-${Date.now()}.csv`;
     a.click();
   };
 
