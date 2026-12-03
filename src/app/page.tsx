@@ -114,17 +114,33 @@ export default function DomainCheckerPage() {
   };
 
   const exportCsv = () => {
+    const isRealGambling = (r: CheckResult) => {
+      if (r.httpCode !== 200) return false;
+      const combined = `${r.title ?? ""} ${r.submitUrl ?? ""} ${
+        r.finalUrl ?? ""
+      }`.toLowerCase();
+      const isBlockedOrNotFound =
+        /404|not found|internetpositif|trustpositif|komdigi|kominfo|blokir|blocked/i.test(
+          combined
+        );
+      if (isBlockedOrNotFound) return false;
+
+      return /(slot|gacor|toto|casino|judi|maxwin|poker|bandar|pragmatic|pgsoft|slot88|hoki|jp|zeus)/i.test(
+        combined
+      );
+    };
+
     const header =
-      "Status,Normalized,Submit_URL,HTTP_Code,Title,Final_URL\n";
+      "Status,Normalized,Submit_URL,HTTP_Code,Title,Final_URL,Submit_Judi_Valid\n";
     const rows = results
-      .map(
-        (r) =>
-          `"${r.status}","${r.normalized}","${r.submitUrl}","${
-            r.httpCode ?? ""
-          }","${(r.title ?? r.reason ?? "").replace(/"/g, '""')}","${
-            r.finalUrl ?? ""
-          }"`
-      )
+      .map((r) => {
+        const validJudiUrl = isRealGambling(r) ? r.submitUrl : "";
+        return `"${r.status}","${r.normalized}","${r.submitUrl}","${
+          r.httpCode ?? ""
+        }","${(r.title ?? r.reason ?? "").replace(/"/g, '""')}","${
+          r.finalUrl ?? ""
+        }","${validJudiUrl}"`;
+      })
       .join("\n");
     const blob = new Blob([header + rows], {
       type: "text/csv;charset=utf-8;",
@@ -307,4 +323,4 @@ export default function DomainCheckerPage() {
       </div>
     </main>
   );
-    }
+}
